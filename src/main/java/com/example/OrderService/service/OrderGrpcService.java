@@ -1,8 +1,7 @@
 package com.example.OrderService.service;
 
 import com.example.OrderService.client.FlightServiceClient;
-import com.example.flight.v1.grpc.PaymentStatusResponse;
-import com.example.flight.v1.grpc.UpdateFlightResponse;
+import com.example.flight.v1.grpc.UpdatePaymentStatusResponse;
 import com.example.order.v1.grpc.*;
 import io.grpc.stub.StreamObserver;
 import lombok.RequiredArgsConstructor;
@@ -30,7 +29,7 @@ public class OrderGrpcService extends OrderServiceGrpc.OrderServiceImplBase {
             responseObserver.onCompleted();
 
             log.info("Successfully processed create order request for flight: {}, success: {}",
-                    request.getFlightId(), response.getSuccess());
+                    request.getFlightId(), response.getMessage());
 
         } catch (Exception e) {
             log.error("Error processing create order request: ", e);
@@ -45,26 +44,40 @@ public class OrderGrpcService extends OrderServiceGrpc.OrderServiceImplBase {
             log.info("Received payment request for flight: {} and passenger: {}",
                     request.getFlightId(), request.getPassengerId());
 
-            MakePaymentResponse response = orderService.makePayment(request);
+            boolean paymentStatusFromBff = "PAID".equalsIgnoreCase(request.getPaymentMethod().trim()) ||
+                    "COMPLETED".equalsIgnoreCase(request.getPaymentMethod().trim()) ||
+                    "SUCCESS".equalsIgnoreCase(request.getPaymentMethod().trim());
+
 
             try {
-                PaymentStatusResponse paymentStatusResponse = flightServiceClient.updatePaymentStatus(
-                        request.getOrderId(),
-                        response.getSuccess()
+                UpdatePaymentStatusResponse paymentStatusResponse = flightServiceClient.updatePaymentStatus(
+                        request.getOrderId(), request.getPaymentMethod()
                 );
-                log.info("Successfully updated payment status in FlightService for order: {}, success: {}",
-                        request.getOrderId(), paymentStatusResponse.getSuccess());
+
+                if(paymentStatusResponse.getSuccess()) {
+                    MakePaymentResponse response = orderService.makePayment(request);
+                    log.info("Seat Lock Found for OrderId {}, Status: {}",
+                            response.getOrderId(), response.getPaymentStatus());
+
+                    responseObserver.onNext(response);
+                    responseObserver.onCompleted();
+
+                    log.info("Successfully processed payment request for flight: {}, success: {}",
+                            request.getFlightId(), response.getSuccess());
+                }
+                log.info("Response from FlightService {} for order: {}, success: {}",
+                        paymentStatusResponse.getMessage(), request.getOrderId(), paymentStatusResponse.getSuccess());
+                responseObserver.onNext(MakePaymentResponse.newBuilder()
+                        .setOrderId(request.getOrderId())
+                        .setSuccess(paymentStatusResponse.getSuccess())
+                        .setPaymentStatus(paymentStatusResponse.getMessage())
+                        .build());
+                responseObserver.onCompleted();
+
             } catch (Exception e) {
                 log.error("Failed to update payment status in FlightService for order: {}",
                         request.getOrderId(), e);
             }
-
-            responseObserver.onNext(response);
-            responseObserver.onCompleted();
-
-            log.info("Successfully processed payment request for flight: {}, success: {}",
-                    request.getFlightId(), response.getSuccess());
-
         } catch (Exception e) {
             log.error("Error processing payment request: ", e);
             responseObserver.onError(e);

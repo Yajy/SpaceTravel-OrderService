@@ -4,6 +4,10 @@ import com.example.OrderService.client.FlightServiceClient;
 import com.example.OrderService.mapper.OrderMapper;
 import com.example.OrderService.model.OrderEntity;
 import com.example.OrderService.repository.OrderRepository;
+import com.example.flight.v1.grpc.GetFlightDetailsRequest;
+import com.example.flight.v1.grpc.GetFlightDetailsResponse;
+import com.example.flight.v1.grpc.UpdatePaymentStatusRequest;
+import com.example.flight.v1.grpc.UpdatePaymentStatusResponse;
 import com.example.order.v1.grpc.*;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -33,14 +37,24 @@ public class OrderServiceImpl implements OrderService {
         logger.info("Creating order for flight: {} and passenger: {}", request.getFlightId(), request.getPassengerId());
 
         try {
-            OrderEntity order = OrderMapper.fromCreateOrderRequest(request);
-            order.setCreateTime(LocalDateTime.now());
-            order.setUpdateTime(LocalDateTime.now());
+            //doing locking here!
+            logger.info("Fetching flight details for flight ID: {}", request.getFlightId());
+            GetFlightDetailsResponse flightDetails = flightServiceClient.getFlightDetails(request.getScheduleId());
 
-            OrderEntity savedOrder = orderRepository.save(order);
-            logger.info("Order created successfully with ID: {}", savedOrder.getId());
+            if (flightDetails.getFlight().getFlightId() != null) {
+                logger.info("Successfully retrieved flight details for flight: {}", flightDetails.getFlight().getFlightName());
 
-            return OrderMapper.toCreateOrderResponse(savedOrder);
+                OrderEntity order = OrderMapper.fromCreateOrderRequest(request, flightDetails);
+                order.setCreateTime(LocalDateTime.now());
+                order.setUpdateTime(LocalDateTime.now());
+
+                OrderEntity savedOrder = orderRepository.save(order);
+                logger.info("Order created successfully with ID: {}", savedOrder.getId());
+                return OrderMapper.toCreateOrderResponse(savedOrder);
+            } else {
+                logger.warn("Flight details not found for flight ID: {}", request.getFlightId());
+                return OrderMapper.createOrderErrorResponse("Flight not found");
+            }
 
         } catch (Exception e) {
             logger.error("Error creating order for flight: {} and passenger: {}",
@@ -74,16 +88,31 @@ public class OrderServiceImpl implements OrderService {
                 if ("PAID".equalsIgnoreCase(request.getPaymentMethod().trim()) ||
                     "COMPLETED".equalsIgnoreCase(request.getPaymentMethod().trim()) ||
                     "SUCCESS".equalsIgnoreCase(request.getPaymentMethod().trim())) {
+
                     order.setPaymentMethod(request.getPaymentMethod());
-                    order.setTotalAmount(request.getAmount());
-                    order.setPrice(request.getAmount());
                     order.setUpdateTime(LocalDateTime.now());
                     order.setPaymentStatus("COMPLETED");
                     order.setOrderStatus("CONFIRMED");
                     order.setAdditionalInfo("Payment completed successfully");
                     OrderEntity savedOrder = orderRepository.save(order);
                     logger.info("Payment successful for order: {}", savedOrder.getId());
-                    return OrderMapper.toMakePaymentResponse(savedOrder);
+
+                    UpdatePaymentStatusResponse paymentResponseForFlight = flightServiceClient.updatePaymentStatus(
+                            savedOrder.getId(), savedOrder.getPaymentStatus()
+                    );
+
+                    if(!paymentResponseForFlight.getSuccess()) {
+                        logger.error("Failed to update payment status in FlightService for order: {}. Message: {}",
+                                savedOrder.getId(), paymentResponseForFlight.getMessage());
+                        return OrderMapper.toMakePaymentResponse(savedOrder);
+                    } else {
+                        logger.info("Payment status updated in FlightService for order: {}", savedOrder.getId());
+                        return MakePaymentResponse.newBuilder()
+                                .setOrderId(savedOrder.getOrderStatus())
+                                .setSuccess(false)
+                                .setMessage(paymentResponseForFlight.getMessage())
+                                .build();
+                    }
 
                 } else {
                     logger.warn("Payment method '{}' does not match expected values", request.getPaymentMethod());
